@@ -31,6 +31,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     else if (count == 3 && wcscmp(args[1], L"--snapshot-wifi") == 0) result = minima::save_preview_snapshot(args[2], true,14);
     else if (count == 3 && wcscmp(args[1], L"--snapshot-bluetooth") == 0) result = minima::save_preview_snapshot(args[2], true,15);
     else if (count == 3 && wcscmp(args[1], L"--snapshot-timer") == 0) result = minima::save_preview_snapshot(args[2], true,16);
+    else if (count == 3 && wcscmp(args[1], L"--snapshot-mixer") == 0) result = minima::save_preview_snapshot(args[2], true,29);
     else if (count == 3 && wcscmp(args[1], L"--snapshot-prayer-clock") == 0) result = minima::save_preview_snapshot(args[2], true,17);
     else if (count == 3 && wcscmp(args[1], L"--snapshot-hover") == 0) result = minima::save_preview_snapshot(args[2], false,18);
     else if (count == 3 && wcscmp(args[1], L"--snapshot-tray-hover") == 0) result = minima::save_preview_snapshot(args[2], true,8);

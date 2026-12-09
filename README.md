@@ -63,7 +63,7 @@ Theme, accent colour, glass tint and strength, icon size, magnification, motion,
 
 <table>
 <tr>
-<td align="center" width="50%"><img src="docs/images/quick-settings.png" alt="Quick settings: Wi-Fi networks"><br><sub><b>Quick settings</b>: tiles you choose, volume and brightness</sub></td>
+<td align="center" width="50%"><img src="docs/images/quick-settings.png" alt="Quick settings: Wi-Fi networks"><br><sub><b>Quick settings</b>: tiles you choose, volume (with a per-app mixer) and brightness</sub></td>
 <td align="center" width="50%"><img src="docs/images/prayer.png" alt="Calendar with prayer times and the Adhan card"><br><sub><b>Calendar and prayers</b>: Adhan and Iqama at a glance</sub></td>
 </tr>
 <tr>

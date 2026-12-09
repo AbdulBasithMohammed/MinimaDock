@@ -285,4 +285,5 @@ bool activate_window(HWND hwnd) {
     if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
     return SetForegroundWindow(hwnd) != FALSE;
 }
+NativeIcon file_icon(const std::wstring& path){return read_icon(path);}
 }
