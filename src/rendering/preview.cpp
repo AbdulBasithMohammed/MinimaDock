@@ -11,6 +11,7 @@
 #include "rendering/dock_settings.h"
 #include "windows/jump_lists.h"
 #include "windows/volume.h"
+#include "windows/audio_mixer.h"
 #include "rendering/icon_paths.h"
 #include "taskbar/launcher_model.h"
 #include "taskbar/emoji_data.h"
@@ -64,7 +65,7 @@ namespace {
 constexpr UINT inventory_ready = WM_APP + 1, windows_changed = WM_APP + 2, visibility_changed=WM_APP+3;
 constexpr UINT foreground_changed=WM_APP+4,names_changed=WM_APP+5;
 constexpr UINT_PTR frame_timer = 1, reconcile_timer = 2, clock_timer = 3, media_title_timer=4, tray_timer=5, desktop_timer=6, popup_input_timer=7, render_retry_timer=8, hover_timer=9, previews_timer=10, preview_delay_timer=16,
-    settings_timer=11, countdown_timer=12, alarm_timer=13, capture_timer=14, pins_timer=17, caret_timer=18, return_focus_timer=19, hide_delay_timer=20;
+    settings_timer=11, countdown_timer=12, alarm_timer=13, capture_timer=14, pins_timer=17, caret_timer=18, return_focus_timer=19, hide_delay_timer=20, mixer_timer=21;
 // Timer alarm card events (WM_APP+20..22 belong to the trial supervisor).
 constexpr UINT alarm_event_message=WM_APP+24,control_list_message=WM_APP+30,pins_folder_message=WM_APP+31;
 HWND event_target = nullptr;
@@ -214,7 +215,7 @@ public:
     D2D1_RECT_F brightness_hit() const {const auto t=brightness_track();return D2D1::RectF(t.left-10,t.top-13,t.right+10,t.top+13);}
 
     // ---- Quick settings: Wi-Fi, Bluetooth, mic, instant capture, timer, updates ----
-    enum class SettingsPage {Main,Wifi,Bluetooth,Timer,AddTiles,Project};
+    enum class SettingsPage {Main,Wifi,Bluetooth,Timer,AddTiles,Project,Mixer};
     enum class TimerState {Idle,Running,Paused,Ringing};
     SettingsPage settings_page=SettingsPage::Main;
     std::wstring prayer_line; // Replaces the date under the clock when set.
@@ -232,6 +233,9 @@ public:
     std::wstring expanded,password; // Expanded row (SSID or device key); typed key.
     bool password_visible=false;
     float list_scroll=0;
+    // Volume mixer page: row 0 is the output device, row i>0 is mixer_apps[i-1].
+    std::vector<MixerApp> mixer_apps;std::vector<NativeIcon> mixer_icons;std::wstring mixer_device;
+    int mixer_drag=-1; // Row whose slider is being dragged.
     // ---- Launcher (the MinimaDock button) ----
     // Local-only search: apps (Windows' All apps list), dock actions, Settings
     // pages and answers (sums, units, dates). Nothing is sent online.
@@ -1095,6 +1099,7 @@ public:
         tune_motion();if(page==settings_page)return;
         page_from=settings_page;page_dir=page==SettingsPage::Main?-1.0f:1.0f;settings_page=page;
         page_slide.snap(0);page_slide.target(1,now,reduced);
+        if(page==SettingsPage::Mixer)list_opened=now;
         if(page==SettingsPage::Wifi||page==SettingsPage::Bluetooth) {
             list_opened=now;knob.snap((page==SettingsPage::Wifi?net.wifi_on:net.bluetooth_on)?1.0f:0.0f);
         }
@@ -1170,10 +1175,16 @@ public:
     struct ListRow {D2D1_RECT_F box;size_t index;bool open;};
     static bool row_needs_password(const WifiNetwork& n){return !n.connected&&!n.saved&&n.secured&&n.password_supported&&n.auth!=10;}
     float row_height(size_t i) const {
+        if(settings_page==SettingsPage::Mixer)return 50;
         if(settings_page==SettingsPage::Wifi){const auto& n=net.networks[i];return n.ssid!=expanded?52.0f:row_needs_password(n)?136.0f:96.0f;}
         return net.devices[i].key==expanded?96.0f:52.0f;
     }
-    size_t list_count() const{return settings_page==SettingsPage::Wifi?net.networks.size():settings_page==SettingsPage::Bluetooth?net.devices.size():0;}
+    size_t list_count() const{return settings_page==SettingsPage::Wifi?net.networks.size():settings_page==SettingsPage::Bluetooth?net.devices.size():settings_page==SettingsPage::Mixer?1+mixer_apps.size():0;}
+    // Inside a mixer row: the slider track (zero height), its hit area and the mute button.
+    static D2D1_RECT_F mixer_track(D2D1_RECT_F row){return D2D1::RectF(row.left+48,row.top+35,row.right-90,row.top+35);}
+    static D2D1_RECT_F mixer_hit(D2D1_RECT_F track){return D2D1::RectF(track.left-10,track.top-12,track.right+10,track.top+12);}
+    static D2D1_RECT_F mixer_mute(D2D1_RECT_F row){return D2D1::RectF(row.right-44,row.top+9,row.right-8,row.top+41);}
+    D2D1_RECT_F volume_arrow() const {const auto r=panel_rect();return D2D1::RectF(r.right-46,r.top+245,r.right-18,r.top+277);}
     float list_extent() const{float h=0;for(size_t i=0;i<list_count();++i)h+=row_height(i);return h;}
     std::vector<ListRow> list_rows() const {
         std::vector<ListRow> rows;const auto area=page_list();float y=area.top-list_scroll;
@@ -1457,6 +1468,32 @@ public:
         if(!d.switchable)text(L"Windows connects it on its own.",D2D1::RectF(b.left+48,b.top+52,b.right-140,b.top+86),0,pal.ink_secondary);
         settings_button(row_button(b),d.switchable?(d.connected?L"Disconnect":L"Connect"):L"Open settings",d.switchable&&!d.connected&&net.bluetooth_busy.empty());
     }
+    // One program's volume (or, in row 0, the output device's): icon, name,
+    // slider, percent and a mute button.
+    void draw_mixer_row(const ListRow& row) {
+        const auto b=row.box;const size_t i=row.index;const bool master=i==0;
+        if(!master&&i-1>=mixer_apps.size())return;
+        const auto inner=D2D1::RectF(b.left,b.top+2,b.right,b.bottom-2);
+        if(master)rect(inner,pal.tile,8);else if(hover(inner))rect(inner,pal.hover,8);
+        const bool available=!master||volume_available;
+        const float level=master?volume_level:mixer_apps[i-1].level;const bool muted=master?volume_muted:mixer_apps[i-1].muted;
+        const float cx=b.left+24,cy=b.top+25;const auto box=D2D1::RectF(cx-12,cy-12,cx+12,cy+12);
+        if(master||mixer_apps[i-1].system)text(master?L"\xE7F5":L"\xE767",D2D1::RectF(cx-16,cy-16,cx+16,cy+16),5,pal.ink,true);
+        else if(const auto bitmap=i-1<mixer_icons.size()?bitmap_icon(mixer_icons[i-1],24):nullptr;bitmap&&bitmap->bitmap)target->DrawBitmap(bitmap->bitmap.get(),box);
+        else {rect(box,pal.tile_edge,6);text(mixer_apps[i-1].name.substr(0,1),box,1,pal.ink,true);}
+        const std::wstring name=master?(!volume_available?L"No output device":mixer_device.empty()?L"Speakers":mixer_device):mixer_apps[i-1].name;
+        text(name,D2D1::RectF(b.left+48,b.top+6,b.right-52,b.top+24),1,pal.ink);
+        const auto t=mixer_track(b);
+        if(available) {
+            slider(t,muted?0.0f:level,muted,mixer_drag==static_cast<int>(i)||hover(mixer_hit(t)));
+            text(std::to_wstring(std::lround(level*100)),D2D1::RectF(t.right+14,b.top+25,b.right-44,b.top+45),0,pal.ink_secondary);
+        } else slider(t,0,false,false,false);
+        const auto m=mixer_mute(b);if(available&&hover(m))rect(m,pal.hover,8);
+        const float mx=(m.left+m.right)/2,my=(m.top+m.bottom)/2;const auto ink=available?pal.ink:pal.ink_secondary;
+        icon_part(Icon::Volume,0,mx,my,16,ink);
+        if(!available||muted)icon_part(Icon::Volume,3,mx,my,16,ink);
+        else {if(level>0)icon_part(Icon::Volume,1,mx,my,16,ink);if(level>=.5f)icon_part(Icon::Volume,2,mx,my,16,ink);}
+    }
     void draw_timer_page(D2D1_RECT_F r) {
         page_header(r,L"Timer",-1);
         const auto left=timer_remaining();const bool ringing=timer_state==TimerState::Ringing;
@@ -1507,6 +1544,8 @@ public:
         }
         if(volume_available)slider(volume_track(),volume_muted?0.0f:volume_level,volume_muted,slider_active||hover(volume_hit()));
         else slider(volume_track(),0,false,false,false);
+        // The arrow opens the volume mixer page.
+        if(hover(volume_arrow()))rect(volume_arrow(),pal.hover,8);
         icon(Icon::Chevron,r.right-32,r.top+261,16,pal.ink);
         const std::wstring volume_label=!volume_available?L"No output device":volume_muted?L"Muted":L"Volume "+std::to_wstring(static_cast<int>(std::lround(volume_level*100)))+L"%";
         text(volume_label,D2D1::RectF(r.left+60,r.top+277,r.right-20,r.top+297),0,pal.ink_secondary);
@@ -1592,7 +1631,12 @@ public:
         if(settings_page==SettingsPage::Timer){draw_timer_page(r);return;}
         if(settings_page==SettingsPage::Project){draw_project_page(r);return;}
         if(settings_page==SettingsPage::AddTiles){draw_add_page(r);return;}
-        const bool wifi=settings_page==SettingsPage::Wifi;
+        const bool wifi=settings_page==SettingsPage::Wifi,mixer=settings_page==SettingsPage::Mixer;
+        if(mixer) {
+            page_header(r,L"Volume mixer",-1);
+            page_footer(r,L"More sound settings",Icon::Gear);
+            if(mixer_apps.empty()){const auto a=page_list();text(L"No apps are using sound right now.",D2D1::RectF(a.left+16,a.top+64,a.right-16,a.top+88),0,pal.ink_secondary);}
+        } else {
         page_header(r,wifi?L"Wi-Fi":L"Bluetooth",wifi?(net.wifi_present?(net.wifi_on?1:0):-1):(net.bluetooth_present?(net.bluetooth_on?1:0):-1));
         page_footer(r,wifi?L"More Wi-Fi settings":L"More Bluetooth settings",wifi?Icon::Refresh:Icon::Plus);
         if(wifi) {
@@ -1604,6 +1648,7 @@ public:
             if(!net.bluetooth_present){page_notice(r,L"No Bluetooth adapter found",L"",nullptr);return;}
             if(!net.bluetooth_on){page_notice(r,L"Bluetooth is turned off",L"Turn it on with the switch above.",nullptr);return;}
             if(net.devices.empty()){page_notice(r,L"No paired devices",L"Add one with + below.",nullptr);return;}
+        }
         }
         const auto area=page_list();
         target->PushAxisAlignedClip(area,D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1619,7 +1664,7 @@ public:
                 target->GetTransform(&before);target->SetTransform(D2D1::Matrix3x2F::Translation(0,(1-e)*8)*before);
                 target->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,D2D1::Matrix3x2F::Identity(),e),row_layer.get());
             }
-            if(wifi)draw_network(row);else draw_device(row);
+            if(mixer)draw_mixer_row(row);else if(wifi)draw_network(row);else draw_device(row);
             if(easing){target->PopLayer();target->SetTransform(before);}
         }
         target->PopAxisAlignedClip();
@@ -2448,6 +2493,7 @@ public:
     static constexpr UINT window_entry_first=2000;static constexpr size_t window_entries=20;
     unsigned jump_session=0;
     VolumeControl volume;
+    AudioMixer mixer;bool mixer_started=false;
     int previews_slot=-1,drag_candidate=-1;
     float drag_down_x=0;
     bool drag_moved=false;
@@ -3074,6 +3120,11 @@ public:
         scene.start_page(page,now());scene.expanded.clear();scene.list_scroll=0;clear_password();
         if(page==Scene::SettingsPage::Wifi){connectivity.scan();connectivity.refresh(true);}
         else if(page==Scene::SettingsPage::Bluetooth)connectivity.refresh(true);
+        else if(page==Scene::SettingsPage::Mixer) {
+            if(!mixer_started){mixer.start(hwnd);mixer_started=true;}else mixer.refresh();
+            // Polled while shown: other apps and Windows' own mixer change levels too.
+            SetTimer(hwnd,mixer_timer,1000,nullptr);
+        }
         schedule();
     }
     // Instant capture: NVIDIA's "save the last minutes" hotkey (Alt+F10), sent
@@ -3239,6 +3290,13 @@ public:
             for(size_t i=0;i<std::size(Scene::project_modes);++i)if(inside(scene.project_cell(i),x,y)){dismiss_panel(true);set_display_mode(Scene::project_modes[i]);return;}
             return;
         }
+        if(scene.settings_page==Page::Mixer) {
+            if(inside(scene.page_footer_link(),x,y)){launch(L"ms-settings:sound");return;}
+            if(inside(scene.page_footer_action(),x,y)){launch(L"ms-settings:apps-volume");return;}
+            if(!inside(scene.page_list(),x,y))return;
+            for(const auto& row:scene.list_rows())if(inside(Scene::mixer_mute(row.box),x,y)){toggle_mixer_mute(row.index);return;}
+            return;
+        }
         const bool wifi=scene.settings_page==Page::Wifi;
         if(inside(scene.page_switch(),x,y)) {
             if(wifi&&scene.net.wifi_present){scene.net.wifi_on=!scene.net.wifi_on;connectivity.set_wifi(scene.net.wifi_on);if(scene.net.wifi_on)connectivity.scan();}
@@ -3286,6 +3344,54 @@ public:
     void volume_from(float x) {
         const auto track=scene.volume_track();wave_volume();
         show_volume((x-track.left)/(track.right-track.left));
+    }
+    // ---- Volume mixer page ----
+    // Like the master slider: after a change, the shown value wins over echoes
+    // of older values for a moment.
+    std::wstring mixer_settle_key,mixer_drag_key;std::int64_t mixer_settle_until=0;
+    void read_mixer() {
+        auto apps=mixer.snapshot();
+        if(scene.mixer_drag>0||now()<mixer_settle_until)
+            for(auto& a:apps)if(a.key==mixer_settle_key)for(const auto& old:scene.mixer_apps)if(old.key==a.key){a.level=old.level;a.muted=old.muted;}
+        scene.mixer_icons.clear();
+        for(const auto& a:apps)scene.mixer_icons.push_back(a.system?NativeIcon{}:file_icon(a.key));
+        scene.mixer_apps=std::move(apps);scene.mixer_device=mixer.device_name();
+        // Rows can come and go: a drag follows its app, or ends when it left.
+        if(scene.mixer_drag>0) {
+            scene.mixer_drag=-1;
+            for(size_t i=0;i<scene.mixer_apps.size();++i)if(scene.mixer_apps[i].key==mixer_drag_key)scene.mixer_drag=static_cast<int>(i+1);
+        }
+        if(scene.settings_page==Scene::SettingsPage::Mixer) {
+            const auto area=scene.page_list();scene.list_scroll=std::clamp(scene.list_scroll,0.0f,std::max(0.0f,scene.list_extent()-(area.bottom-area.top)));
+        }
+    }
+    void set_mixer_level(size_t row,float value) {
+        value=std::clamp(value,0.0f,1.0f);
+        if(row==0){if(volume.available()){wave_volume();show_volume(value);}return;}
+        if(row-1>=scene.mixer_apps.size())return;
+        auto& app=scene.mixer_apps[row-1];app.level=value;if(value>0)app.muted=false;
+        mixer.set_level(app.key,value);mixer_settle_key=app.key;mixer_settle_until=now()+600;schedule();
+    }
+    void mixer_level_from(size_t row,float x) {
+        for(const auto& r:scene.list_rows())if(r.index==row){const auto t=Scene::mixer_track(r.box);set_mixer_level(row,(x-t.left)/(t.right-t.left));return;}
+    }
+    void adjust_mixer(size_t row,float delta) {
+        if(row==0){adjust_volume(delta);return;}
+        if(row-1<scene.mixer_apps.size())set_mixer_level(row,scene.mixer_apps[row-1].level+delta);
+    }
+    void toggle_mixer_mute(size_t row) {
+        if(row==0){if(volume.available()){volume.set_muted(!volume.muted());read_volume();}}
+        else if(row-1<scene.mixer_apps.size()) {
+            auto& app=scene.mixer_apps[row-1];app.muted=!app.muted;
+            mixer.set_muted(app.key,app.muted);mixer_settle_key=app.key;mixer_settle_until=now()+600;
+        }
+        schedule();
+    }
+    // The mixer row whose slider is under a panel point, or -1.
+    int mixer_slider_at(D2D1_POINT_2F pt) const {
+        if(scene.panel!=Panel::Settings||scene.settings_page!=Scene::SettingsPage::Mixer||!inside(scene.page_list(),pt.x,pt.y))return -1;
+        for(const auto& row:scene.list_rows())if(inside(Scene::mixer_hit(Scene::mixer_track(row.box)),pt.x,pt.y)&&(row.index>0||scene.volume_available))return static_cast<int>(row.index);
+        return -1;
     }
     void show_brightness(int percent) {
         scene.brightness_level=std::clamp(percent,0,100);
@@ -4282,7 +4388,7 @@ public:
                     if(scene.settings_page!=Scene::SettingsPage::Main){settings_page_click(x,y);return;}
                     if(quick_click(x,y))return;
                     for(size_t i=0;i<tiles_per_page;++i)if(const auto tile=scene.slot_tile(i);tile!=Tile::Count&&inside(scene.settings_tile(i),x,y)){settings_tile_click(tile,Scene::split_tile(tile)&&inside(scene.tile_arrow(i),x,y));return;}
-                    if(inside(D2D1::RectF(r.right-46,r.top+245,r.right-18,r.top+277),x,y))launch(L"ms-settings:sound");
+                    if(inside(scene.volume_arrow(),x,y)){open_page(Scene::SettingsPage::Mixer);return;}
                     if(volume.available()&&inside(scene.volume_mute_rect(),x,y)){volume.set_muted(!volume.muted());read_volume();schedule();}
                     if(inside(D2D1::RectF(r.right-45,r.bottom-36,r.right-16,r.bottom-5),x,y))launch(L"ms-settings:");
                     if(!scene.recovery_entry.empty() && inside(D2D1::RectF(r.left+20,r.bottom-33,r.right-88,r.bottom-8),x,y)) {
@@ -4585,6 +4691,9 @@ public:
         }
         case media_changed_message:scene.media=media.snapshot();schedule();return 0;
         case volume_changed_message:if(w==1)volume.refresh();read_volume();schedule();return 0;
+        case mixer_changed_message: // wParam 1: an app opened a new audio session.
+            if(w==1){if(scene.panel==Panel::Settings&&scene.settings_page==Scene::SettingsPage::Mixer)mixer.refresh();return 0;}
+            read_mixer();schedule();return 0;
         case connectivity_changed_message:scene.net=connectivity.snapshot();schedule();return 0;
         case brightness_changed_message:
             scene.brightness_available=brightness.available();if(!scene.brightness_active)scene.brightness_level=brightness.level();
@@ -4662,6 +4771,7 @@ public:
         case WM_MOUSEMOVE: {
             const float x=GET_X_LPARAM(l)*96.0f/dpi,raw_y=GET_Y_LPARAM(l)*96.0f/dpi,y=raw_y-(live_dock?visibility.offset():0);
             if(scene.slider_active){volume_from(panel_point(x,y).x);return 0;}
+            if(scene.mixer_drag>=0){mixer_level_from(static_cast<size_t>(scene.mixer_drag),panel_point(x,y).x);return 0;}
             if(scene.brightness_active){brightness_from(panel_point(x,y).x);return 0;}
             if(quick_move(panel_point(x,y)))return 0;
             if(drag_candidate>=0&&scene.dragging<0&&std::abs(x-drag_down_x)>6)begin_drag();
@@ -4686,6 +4796,10 @@ public:
             if(scene.panel==Panel::Settings&&scene.settings_page==Scene::SettingsPage::Main&&scene.volume_available&&inside(scene.panel_rect(),x,y)) {
                 const auto point=panel_point(x,y);
                 if(inside(scene.volume_hit(),point.x,point.y)){scene.slider_active=true;volume_from(point.x);return 0;}
+            }
+            if(scene.panel==Panel::Settings&&inside(scene.panel_rect(),x,y))if(const int row=mixer_slider_at(panel_point(x,y));row>=0) {
+                scene.mixer_drag=row;mixer_drag_key=row>0?scene.mixer_apps[static_cast<size_t>(row-1)].key:std::wstring{};
+                mixer_level_from(static_cast<size_t>(row),panel_point(x,y).x);return 0;
             }
             if(scene.panel==Panel::Settings&&inside(scene.panel_rect(),x,y)&&over_brightness(panel_point(x,y))) {
                 scene.brightness_active=true;brightness_from(panel_point(x,y).x);return 0;
@@ -4714,6 +4828,7 @@ public:
             if(scene.power_holding>=0){scene.power_holding=-1;schedule();} // Released early: nothing happens.
             if(scene.slider_active){scene.slider_active=false;volume_settle_until=now()+400;ReleaseCapture();schedule();return 0;}
             if(scene.brightness_active){scene.brightness_active=false;ReleaseCapture();schedule();return 0;}
+            if(scene.mixer_drag>=0){scene.mixer_drag=-1;volume_settle_until=now()+400;ReleaseCapture();schedule();return 0;}
             if(quick_release()){ReleaseCapture();return 0;}
             if(scene.dragging>=0){end_drag(true);ReleaseCapture();return 0;}
             drag_candidate=-1;
@@ -4723,7 +4838,7 @@ public:
         case WM_CAPTURECHANGED:
             if(reinterpret_cast<HWND>(l)!=hwnd) {
                 if(scene.dragging>=0)end_drag(false);
-                quick_cancel();scene.slider_active=scene.brightness_active=false;drag_candidate=-1;
+                quick_cancel();scene.slider_active=scene.brightness_active=false;scene.mixer_drag=-1;drag_candidate=-1;
             }
             scene.clear_press();schedule();return 0;
         case WM_CONTEXTMENU: {
@@ -4759,6 +4874,12 @@ public:
             if(scene.panel==Panel::Launcher&&inside(scene.panel_rect(),x,y)&&!scene.launch_rows.empty()) {
                 const auto area=scene.launch_list();const float extent=scene.launch_rows.back().bottom;
                 scene.launch_scroll=std::clamp(scene.launch_scroll-notches*item_step(),0.0f,std::max(0.0f,extent-(area.bottom-area.top)));schedule();return 0;
+            }
+            if(scene.panel==Panel::Settings&&scene.settings_page==Scene::SettingsPage::Mixer&&inside(scene.panel_rect(),x,y)) {
+                // Over a slider the wheel sets that app's volume; elsewhere it scrolls.
+                if(const int row=mixer_slider_at(panel_point(x,y));row>=0){adjust_mixer(static_cast<size_t>(row),.02f*notches);return 0;}
+                const auto area=scene.page_list();
+                scene.list_scroll=std::clamp(scene.list_scroll-notches*50,0.0f,std::max(0.0f,scene.list_extent()-(area.bottom-area.top)));schedule();return 0;
             }
             if(scene.panel==Panel::Settings&&(scene.settings_page==Scene::SettingsPage::Wifi||scene.settings_page==Scene::SettingsPage::Bluetooth)&&inside(scene.panel_rect(),x,y)) {
                 const auto area=scene.page_list();
@@ -4888,6 +5009,7 @@ public:
                 if(!tray.tick()||GetForegroundWindow()!=hwnd){set_panel(Panel::None);fullscreen();schedule();}
             }
             else if(w==settings_timer){if(scene.panel==Panel::Settings)connectivity.refresh(scene.settings_page!=Scene::SettingsPage::Main);else KillTimer(hwnd,settings_timer);}
+            else if(w==mixer_timer){if(scene.panel==Panel::Settings&&scene.settings_page==Scene::SettingsPage::Mixer)mixer.refresh();else KillTimer(hwnd,mixer_timer);}
             else if(w==countdown_timer)timer_tick();
             else if(w==alarm_timer){KillTimer(hwnd,alarm_timer);PlaySoundW(nullptr,nullptr,0);}
             else if(w==capture_timer)send_capture_keys();
@@ -4962,7 +5084,7 @@ public:
             KillTimer(hwnd,desktop_timer);desktop_toggle.restore_on_exit();
             KillTimer(hwnd,tray_timer);tray.stop();
             KillTimer(hwnd,hover_timer);KillTimer(hwnd,previews_timer);previews.close(false);
-            volume.stop();if(shell_hook)DeregisterShellHookWindow(hwnd);
+            volume.stop();mixer.stop();if(shell_hook)DeregisterShellHookWindow(hwnd);
             KillTimer(hwnd,settings_timer);KillTimer(hwnd,countdown_timer);KillTimer(hwnd,capture_timer);stop_alarm();alarm_card.close(false);
             connectivity.stop();updates.stop();brightness.stop();customize.close();app_updater.stop();reserve_bar(false);launcher_index.stop();file_search.stop();windows_key.stop();pin_watch.stop();KillTimer(hwnd,pins_timer);
             prayer_toast.close();prayers.stop();
@@ -5088,6 +5210,12 @@ int save_preview_snapshot(const std::wstring& path, bool expanded,int panel) {
         else if(panel==18&&scene.shown_groups()>2){ // Hovered app, springs settled, name shown.
             const auto button=scene.app_rect(2);scene.pointer_x=(button.left+button.right)/2;scene.pointer_y=(button.top+button.bottom)/2;
             scene.set_hovered(3,0);scene.tooltip_target=3;scene.sync_tooltip(0);scene.stop_feedback();
+        }
+        else if(panel==29) { // Volume mixer page with sample apps.
+            scene.panel=Panel::Settings;scene.settings_page=Scene::SettingsPage::Mixer;
+            scene.volume_available=true;scene.volume_level=.62f;scene.mixer_device=L"Speakers";
+            const auto app=[&](const wchar_t* name,float level,bool muted,bool system){MixerApp a;a.key=name;a.name=name;a.level=level;a.muted=muted;a.system=system;scene.mixer_apps.push_back(a);};
+            app(L"Brave",1,false,false);app(L"Discord",.45f,false,false);app(L"Spotify",.7f,true,false);app(L"System sounds",.8f,false,true);
         }
         else if(panel>=14&&panel<=16) {
             // Quick settings pages with sample data (no live services in snapshots).

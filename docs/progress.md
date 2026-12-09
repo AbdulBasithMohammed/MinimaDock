@@ -449,3 +449,8 @@ The user decided MinimaDock is now the production taskbar, not a test. `tools/In
 Builds: MinimaDock.exe 7512495ACFEB9CED and MinimaDockTrial.exe 26DF0FAABCE8055D, both accepted by Smart App Control. Installed and running; a forced kill of the dock was restarted automatically with the Windows taskbar kept hidden.
 
 - Release packaging: download zip with one-click Install/Uninstall, empty default masjid website, persistent bar hides for browser full-screen video, new README. Dock build B8F2DDAB86CFD8BE accepted.
+
+## 1.0.4: per-app volume mixer (2026-12-09)
+
+- The arrow beside the Quick settings volume slider opens a Volume mixer page: the output device first, then one row per program using sound (sessions of one program share a row), each with a slider and a mute button. Core Audio session work runs on its own thread; the page polls every second while shown.
+- Verified: portable build and model tests, enumeration of real sessions, level/mute writes on a silent test session, launch check, and the installed dock running.

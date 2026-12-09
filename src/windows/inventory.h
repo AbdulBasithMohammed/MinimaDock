@@ -14,4 +14,5 @@ std::wstring taskbar_pins_folder();
 std::wstring shortcut_target(const std::wstring& path); // A .lnk file's target.
 std::vector<AppWindow> collect_windows(DWORD own_pid);
 bool activate_window(HWND hwnd);
+NativeIcon file_icon(const std::wstring& path); // A file's shell icon (cached).
 }
