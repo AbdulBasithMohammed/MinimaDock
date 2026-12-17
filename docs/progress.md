@@ -454,3 +454,8 @@ Builds: MinimaDock.exe 7512495ACFEB9CED and MinimaDockTrial.exe 26DF0FAABCE8055D
 
 - The arrow beside the Quick settings volume slider opens a Volume mixer page: the output device first, then one row per program using sound (sessions of one program share a row), each with a slider and a mute button. Core Audio session work runs on its own thread; the page polls every second while shown.
 - Verified: portable build and model tests, enumeration of real sessions, level/mute writes on a silent test session, launch check, and the installed dock running.
+
+## 1.0.5: easier Show desktop button (2026-12-17)
+
+- The Show desktop target was a 14 x 26 DIP sliver drawn as a 1 px line. It now covers the pill's whole rounded right end at full height, and the visible button is a reverse-C crescent that follows the pill's curve: faint at rest, brighter on hover and press, accent when focused. Layout widths are unchanged, and it is still hidden and inactive while compact.
+- Verified: portable build and tests, launch check, rendered dock and hover snapshots, and the installed dock running.
