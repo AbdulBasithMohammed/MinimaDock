@@ -1916,9 +1916,11 @@ public:
     D2D1_RECT_F clock_rect() const { const auto s=system_rect();const auto cy=layout().center_y;return D2D1::RectF(s.left+81,cy-19,s.right,cy+19); }
     D2D1_RECT_F desktop_button_rect() const {
         const auto l=layout();const auto right=l.expanded_right(),cy=l.center_y;
-        // Keep the hidden sliver in its utility wing while the capsule reveals
-        // it, rather than sweeping a desktop target across the last app.
-        return D2D1::RectF(right-4-DockLayout::desktop_width,cy-13,right-4,cy+13);
+        // Keep the hidden cap in its utility wing while the capsule reveals
+        // it, rather than sweeping a desktop target across the last app. The
+        // target covers the pill's whole rounded end (full height, up to the
+        // clock) so it is easy to hit; a reverse-C crescent in it lights up.
+        return D2D1::RectF(right-10-DockLayout::desktop_width,cy-DockLayout::button/2,right,cy+DockLayout::button/2);
     }
     Panel drawn_panel() const {return panel==Panel::None?exiting_panel:panel;}
     D2D1_RECT_F panel_rect() const {
@@ -2354,16 +2356,38 @@ public:
             const auto show_desktop=desktop_button_rect();
             const bool desktop_over=p>.85f&&hover(show_desktop);
             const bool desktop_focused=p>.85f&&focus==static_cast<int>(shown_groups())+4;
-            // A slim separator at the outer edge, like the native taskbar.
-            // Hover brightens the edge instead of drawing a floating button box.
-            if(p>.01f){
-                const auto separator=show_desktop.left+3;
-                bubble((show_desktop.left+show_desktop.right)/2,cy,desktop_pulse,p,(show_desktop.right-show_desktop.left)/36);
-                const auto desktop_scale=click_scale(desktop_pulse,control_pressed==static_cast<int>(shown_groups())+4);
-                line(separator,cy-13*desktop_scale,separator,cy+13*desktop_scale,
-                    desktop_focused?pal.accent:fade(pal.ink,(desktop_over?1.0f:.4f)*p),desktop_over||desktop_focused?2.0f:1.0f);
-            }
             target->PopAxisAlignedClip();
+            // The pill's rounded end is the button: a reverse-C crescent whose
+            // inner edge follows the outer curve. Faint at rest, lit on hover,
+            // brighter on press; no bar or line. Hidden while compact, because
+            // the shrinking pill's right edge moves left of the fixed target.
+            if(p>.01f&&r.right>show_desktop.left){
+                const auto pressed_scale=click_scale(desktop_pulse,control_pressed==static_cast<int>(shown_groups())+4);
+                const float press=std::clamp((1-pressed_scale)/.06f,0.0f,1.0f);
+                const float strength=desktop_focused?.30f:(desktop_over?.13f:.05f)+.09f*press;
+                const auto cap_color=fade(desktop_focused?pal.accent:pal.ink,strength*p);
+                constexpr float band=20;
+                target->PushAxisAlignedClip(D2D1::RectF(show_desktop.left-band,r.top,r.right,r.bottom),D2D1_ANTIALIAS_MODE_ALIASED);
+                ComPtr<ID2D1PathGeometry> crescent;
+                if(bar)rect(D2D1::RectF(r.right-.5f-band,r.top+.5f,r.right-.5f,r.bottom-.5f),cap_color);
+                else if(SUCCEEDED(factory->CreatePathGeometry(crescent.put()))) {
+                    const float top=r.top+.5f,bottom=r.bottom-.5f,radius=(bottom-top)/2,mid=(top+bottom)/2,outer=r.right-.5f-radius,inner=outer-band;
+                    const auto size=D2D1::SizeF(radius,radius);
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if(SUCCEEDED(crescent->Open(sink.put()))) {
+                        sink->BeginFigure(D2D1::Point2F(inner,top),D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine(D2D1::Point2F(outer,top));
+                        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(outer+radius,mid),size,0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(outer,bottom),size,0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                        sink->AddLine(D2D1::Point2F(inner,bottom));
+                        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(inner+radius,mid),size,0,D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                        sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(inner,top),size,0,D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,D2D1_ARC_SIZE_SMALL));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if(SUCCEEDED(sink->Close())){color(cap_color);target->FillGeometry(crescent.get(),brush.get());}
+                    }
+                }
+                target->PopAxisAlignedClip();
+            }
             if(desktop_over||desktop_focused) {
                 const auto tooltip=D2D1::RectF(r.right-112,cy-52,r.right,cy-26);
                 glass_tooltip(tooltip);
